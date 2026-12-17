@@ -677,6 +677,64 @@ TEST_F(DeviceRelayTest, BusyBufferDeviceFallsBackToTheTurn) {
     EXPECT_EQ(fallbacks, 0);
 }
 
+// A slot goes to the peer, or to the next transfer, only once the copy into
+// or out of it has finished: a copy still running when the slot moved on is
+// how a relayed put sends old bytes, or a relayed get has its slot
+// overwritten under it. The gates hold a copy as if it were still running.
+TEST_F(DeviceRelayTest, SlotMovesOnOnlyAfterItsCopy) {
+    // One slot for each role, on one device.
+    constexpr size_t kBig = kStaging / 2;
+    start({}, 1, kBig);
+    auto first = pattern(4096, 71), second = pattern(4096, 72);
+
+    // A put whose copy into the slot is still running: the owner has not
+    // been asked, and a second put waits for the slot.
+    requester.staging->closeIn();
+    auto put = requester.relay->submit(
+        {{owner.name, first.data(), remote(0), first.size()}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(put);
+    requester.staging->waitForCopyIn();
+    auto next = requester.relay->submit(
+        {{owner.name, second.data(), remote(8192), second.size()}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(next);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(owner.relay->stats().served_requests, 0u);
+    EXPECT_FALSE(TransferFuture(put).isReady());
+    EXPECT_FALSE(TransferFuture(next).isReady());
+    requester.staging->open();
+    ASSERT_EQ(TransferFuture(put).get(), ErrorCode::OK);
+    ASSERT_EQ(TransferFuture(next).get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, first.data(), first.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region + 8192, second.data(), second.size()),
+              0);
+
+    // A get whose copy out of the slot is still running: a put waiting for
+    // the slot does not overwrite it, so the get reads what it asked for.
+    std::vector<char> back(first.size());
+    auto third = pattern(4096, 73);
+    requester.staging->close();
+    auto get = requester.relay->submit(
+        {{owner.name, back.data(), remote(0), back.size()}},
+        TransferRequest::READ, countingFallback());
+    ASSERT_TRUE(get);
+    requester.staging->waitForCopy();
+    auto overwrite = requester.relay->submit(
+        {{owner.name, third.data(), remote(16384), third.size()}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(overwrite);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(owner.relay->stats().served_requests, 3u);
+    EXPECT_FALSE(TransferFuture(get).isReady());
+    requester.staging->open();
+    ASSERT_EQ(TransferFuture(get).get(), ErrorCode::OK);
+    ASSERT_EQ(TransferFuture(overwrite).get(), ErrorCode::OK);
+    EXPECT_EQ(back, first);
+    EXPECT_EQ(std::memcmp(owner.region + 16384, third.data(), third.size()), 0);
+    EXPECT_EQ(fallbacks, 0);
+}
+
 // Host staging finds a peer's relay in the options: a host buffer names
 // none in the segment descriptors.
 TEST_F(DeviceRelayTest, HostStagingFindsPeersInTheOptions) {
