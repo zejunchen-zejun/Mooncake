@@ -3,6 +3,10 @@
 
 #include "cuda_alike.h"
 
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
+
 #if defined(USE_HIP)
 
 namespace mooncake {
@@ -13,6 +17,47 @@ void EnsureHipAcceleratorDeviceLinked() {}
 namespace {
 
 void FreeHipPinnedHostBuffer(void* addr) { hipHostFree(addr); }
+
+// MC_HIP_COPY_SYNC=1 keeps the blocking hipMemcpy on the legacy null stream.
+bool UseLegacySyncCopy() {
+    static const bool legacy = [] {
+        const char* env = std::getenv("MC_HIP_COPY_SYNC");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    return legacy;
+}
+
+// One non-blocking stream per (thread, device). A copy on it neither waits
+// for nor holds up work other threads of the process put on the null stream.
+// Streams live as long as their thread; none is destroyed at exit, when the
+// runtime may already be gone.
+hipStream_t ThreadCopyStream(int device_id) {
+    thread_local std::unordered_map<int, hipStream_t> streams;
+    auto it = streams.find(device_id);
+    if (it != streams.end()) return it->second;
+    hipStream_t stream = nullptr;
+    if (hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) != hipSuccess) {
+        hipGetLastError();
+        stream = nullptr;
+    }
+    streams.emplace(device_id, stream);
+    return stream;
+}
+
+// hipMemcpy, waited for. hipMemcpy can return before the copy has finished:
+// a device-to-device copy is asynchronous with respect to the host, and so is
+// the DMA of a copy from pageable host memory.
+bool BlockingCopy(void* dst, const void* src, size_t size, hipMemcpyKind kind) {
+    if (hipMemcpy(dst, src, size, kind) != hipSuccess) {
+        hipGetLastError();
+        return false;
+    }
+    if (hipStreamSynchronize(nullptr) != hipSuccess) {
+        hipGetLastError();
+        return false;
+    }
+    return true;
+}
 
 class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
    public:
@@ -63,13 +108,30 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
                 kind = hipMemcpyDefault;
                 break;
         }
-        if (hipMemcpy(dst, src, size, kind) != hipSuccess) return false;
-        // hipMemcpy can return before the copy has finished: a device-to-device
-        // copy is asynchronous with respect to the host, and so is the DMA of a
-        // copy from pageable host memory. Callers reuse or hand off the
-        // memory as soon as Copy returns (the device relay's staging slots,
-        // the local copy path), so wait for it here.
-        return hipStreamSynchronize(nullptr) == hipSuccess;
+        // Callers reuse or hand off the memory as soon as Copy returns (the
+        // device relay's staging slots, the local copy path), so every path
+        // below returns only once the copy has finished.
+        if (UseLegacySyncCopy()) {
+            return BlockingCopy(dst, src, size, kind);
+        }
+        int device_id = -1;
+        if (hipGetDevice(&device_id) != hipSuccess) {
+            hipGetLastError();
+            device_id = -1;
+        }
+        hipStream_t stream = ThreadCopyStream(device_id);
+        if (stream == nullptr) {
+            return BlockingCopy(dst, src, size, kind);
+        }
+        const bool enqueued =
+            hipMemcpyAsync(dst, src, size, kind, stream) == hipSuccess;
+        if (!enqueued) hipGetLastError();
+        // Also after a failed enqueue: nothing of it may still be running.
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            hipGetLastError();
+            return false;
+        }
+        return enqueued;
     }
 
     PinnedHostBuffer AllocatePinnedHost(size_t size) const override {

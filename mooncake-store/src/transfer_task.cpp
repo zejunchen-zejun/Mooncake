@@ -736,16 +736,33 @@ void NofWorkerPool::workerThread(int work_idx) {
 // ============================================================================
 // MemcpyWorkerPool Implementation
 // ============================================================================
-// Since memcpy is bound by memory bandwidth, we only need one worker thread.
+// A CPU memcpy is bound by memory bandwidth, so one worker thread is the
+// default. A device copy (hipMemcpy / cudaMemcpy) runs on the GPU's DMA
+// engines, where a second thread lets a put and a get of one client overlap:
+// MC_STORE_MEMCPY_WORKERS raises the count.
 constexpr int kDefaultMemcpyWorkers = 1;
+constexpr int kMaxMemcpyWorkers = 16;
+
+static int MemcpyWorkerCount() {
+    const char* env = std::getenv("MC_STORE_MEMCPY_WORKERS");
+    if (env == nullptr || *env == '\0') return kDefaultMemcpyWorkers;
+    char* end = nullptr;
+    const long value = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || value < 1 || value > kMaxMemcpyWorkers) {
+        LOG(WARNING) << "Invalid MC_STORE_MEMCPY_WORKERS='" << env
+                     << "', using " << kDefaultMemcpyWorkers;
+        return kDefaultMemcpyWorkers;
+    }
+    return static_cast<int>(value);
+}
 
 MemcpyWorkerPool::MemcpyWorkerPool() : shutdown_(false) {
-    VLOG(1) << "Creating MemcpyWorkerPool with " << kDefaultMemcpyWorkers
-            << " workers";
+    const int num_workers = MemcpyWorkerCount();
+    VLOG(1) << "Creating MemcpyWorkerPool with " << num_workers << " workers";
 
     // Start worker threads
-    workers_.reserve(kDefaultMemcpyWorkers);
-    for (int i = 0; i < kDefaultMemcpyWorkers; ++i) {
+    workers_.reserve(num_workers);
+    for (int i = 0; i < num_workers; ++i) {
         workers_.emplace_back(&MemcpyWorkerPool::workerThread, this);
     }
 }
