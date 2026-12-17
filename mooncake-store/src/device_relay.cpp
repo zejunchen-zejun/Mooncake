@@ -15,6 +15,7 @@
 #include "device_relay.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
@@ -126,14 +127,21 @@ class SlotPool {
         stopped_ = false;
     }
 
-    std::optional<Slot> acquire() {
+    // A slot of device `preferred` when it has one free; the turn of the
+    // other devices stays where it was.
+    std::optional<Slot> acquire(std::optional<size_t> preferred = {}) {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock,
                  [this] { return stopped_ || live_ == 0 || available_ > 0; });
         if (available_ == 0) return std::nullopt;
         size_t device = next_;
-        while (free_[device].empty()) device = (device + 1) % free_.size();
-        next_ = (device + 1) % free_.size();
+        if (preferred && *preferred < free_.size() &&
+            !free_[*preferred].empty()) {
+            device = *preferred;
+        } else {
+            while (free_[device].empty()) device = (device + 1) % free_.size();
+            next_ = (device + 1) % free_.size();
+        }
         Slot slot{device, free_[device].back()};
         free_[device].pop_back();
         --available_;
@@ -210,26 +218,37 @@ bool deviceLinked(const TransferMetadata::SegmentDesc& peer,
 
 class HostRelayStaging final : public DeviceRelayStaging {
    public:
-    HostRelayStaging(int32_t device_id, void* base, size_t size)
-        : device_id_(device_id), base_(base), size_(size) {}
+    HostRelayStaging(int32_t device_id, void* base, size_t size,
+                     std::optional<int32_t> simulated_device)
+        : device_id_(device_id),
+          base_(base),
+          size_(size),
+          simulated_device_(simulated_device) {}
     ~HostRelayStaging() override { std::free(base_); }
     int32_t deviceId() const override { return device_id_; }
     void* base() const override { return base_; }
     size_t size() const override { return size_; }
-    bool copyIn(void* staging, const void* host, size_t length) override {
-        std::memcpy(staging, host, length);
+    bool copyIn(void* staging, const void* local, size_t length) override {
+        std::memcpy(staging, local, length);
         return true;
     }
-    bool copyOut(void* host, const void* staging, size_t length) override {
-        std::memcpy(host, staging, length);
+    bool copyOut(void* local, const void* staging, size_t length) override {
+        std::memcpy(local, staging, length);
         return true;
     }
-    bool isHostMemory(const void*) const override { return true; }
+    bool isHostMemory(const void*) const override { return !simulated_device_; }
+    bool isDeviceMemory(const void*) const override {
+        return simulated_device_.has_value();
+    }
+    int32_t deviceOf(const void*) const override {
+        return simulated_device_.value_or(-1);
+    }
 
    private:
     int32_t device_id_;
     void* base_;
     size_t size_;
+    std::optional<int32_t> simulated_device_;
 };
 
 #if defined(USE_HIP)
@@ -247,7 +266,9 @@ class HipRelayStaging final : public DeviceRelayStaging {
     // The local side of a piece is host memory (a DRAM segment or a host
     // buffer) or, for a client that moves device memory such as an engine's
     // KV staging pool, device memory of this process: then the copy into or
-    // out of the slot stays on the devices.
+    // out of the slot stays on the devices (a peer copy when the buffer is on
+    // another device). Copy returns once the copy has finished, so the slot
+    // can go to the peer or the next round right away.
     bool copyIn(void* staging, const void* local, size_t length) override {
         device_->SetContext(device_id_);
         return device_->Copy(staging, local, length,
@@ -269,6 +290,10 @@ class HipRelayStaging final : public DeviceRelayStaging {
         return device_->QueryPointer(address).kind ==
                device::MemoryKind::kDevice;
     }
+    int32_t deviceOf(const void* address) const override {
+        const auto info = device_->QueryPointer(address);
+        return info.kind == device::MemoryKind::kDevice ? info.device_id : -1;
+    }
 
    private:
     const device::AcceleratorDevice* device_;
@@ -280,11 +305,12 @@ class HipRelayStaging final : public DeviceRelayStaging {
 
 }  // namespace
 
-std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(size_t bytes,
-                                                         int32_t device_id) {
+std::unique_ptr<DeviceRelayStaging> MakeHostRelayStaging(
+    size_t bytes, int32_t device_id, std::optional<int32_t> simulated_device) {
     void* base = nullptr;
     if (bytes == 0 || posix_memalign(&base, 4096, bytes) != 0) return nullptr;
-    return std::make_unique<HostRelayStaging>(device_id, base, bytes);
+    return std::make_unique<HostRelayStaging>(device_id, base, bytes,
+                                              simulated_device);
 }
 
 std::vector<std::unique_ptr<DeviceRelayStaging>> MakeAcceleratorRelayStagings(
@@ -337,7 +363,10 @@ class DeviceRelay::Impl {
           device_bytes_(stagings_.size()),
           options_(options),
           segment_name_(std::move(segment_name)),
-          requester_(UuidToString(generate_uuid())) {}
+          requester_(UuidToString(generate_uuid())) {
+        for (size_t i = 0; i < stagings_.size(); ++i)
+            staging_of_device_.emplace(stagings_[i]->deviceId(), i);
+    }
 
     ~Impl() { stop(); }
 
@@ -445,9 +474,11 @@ class DeviceRelay::Impl {
                            std::to_string(device.bytes);
             }
             LOG(INFO) << "Device relay stopped: relayed " << s.relayed_ops
-                      << " ops / " << s.relayed_bytes << " bytes, "
+                      << " ops / " << s.relayed_bytes << " bytes ("
+                      << s.device_source_ops << " from device buffers), "
                       << s.fallback_ops << " fell back, " << s.failed_ops
-                      << " failed; served " << s.served_requests
+                      << " failed, " << s.refused.total()
+                      << " refused (strict); served " << s.served_requests
                       << " requests / " << s.served_bytes << " bytes, rejected "
                       << s.rejected_requests << "; retired " << s.retired_slots
                       << " slots; bytes by device:" << devices;
@@ -474,32 +505,67 @@ class DeviceRelay::Impl {
         peers_.clear();
     }
 
-    bool eligible(const std::string& endpoint, uint64_t remote, uint64_t length,
-                  const std::vector<Slice>& slices) {
-        if (!registered_ || endpoint.empty() || endpoint == segment_name_ ||
-            length < options_.min_bytes || outbound_.empty())
-            return false;
-        const auto peer = lookup(endpoint);
-        if (!peer || peer->rpc_endpoint == endpoint_) return false;
-        if (!options_.same_host &&
-            hostOf(peer->rpc_endpoint) == hostOf(endpoint_))
-            return false;
-        for (const auto& [address, size] : peer->device_ranges) {
+    Route route(const std::string& endpoint, uint64_t remote, uint64_t length,
+                const std::vector<Slice>& slices, Refusal* reason) {
+        auto decline = [&](Refusal why) {
+            if (reason) *reason = why;
+            return options_.strict ? Route::kRefuse : Route::kEngine;
+        };
+        if (endpoint.empty()) return decline(Refusal::kOther);
+        // This process's own segment.
+        if (endpoint == segment_name_) return Route::kEngine;
+        const CachedPeer known = lookup(endpoint);
+        if (!known.peer) return decline(Refusal::kNoPeerRelay);
+        const Peer& peer = *known.peer;
+        // Device memory of the peer: the device transport reaches it.
+        for (const auto& [address, size] : peer.device_ranges) {
             if (remote < address + size && address < remote + length)
-                return false;
+                return Route::kEngine;
         }
+        // Another process on this host: loopback, not the network.
+        const bool same_host =
+            !peer.rpc_endpoint.empty() && !endpoint_.empty()
+                ? hostOf(peer.rpc_endpoint) == hostOf(endpoint_)
+                : hostOf(endpoint) == hostOf(segment_name_);
+        if (same_host && !options_.same_host) return Route::kEngine;
+        // Host memory of another host.
+        if (!registered_ || outbound_.empty())
+            return decline(Refusal::kRelayStopped);
+        if (known.suspended) return decline(Refusal::kPeerSuspended);
+        if (peer.rpc_endpoint.empty() || peer.rpc_endpoint == endpoint_)
+            return decline(Refusal::kNoPeerRelay);
+        if (!options_.strict && length < options_.min_bytes)
+            return Route::kEngine;
         // Host memory, or device memory of this process when the relay may
         // carry it (MC_STORE_DEVICE_RELAY_DEVICE_SOURCE, on by default): the
         // slot copy is then device to device and the middle hop is unchanged.
+        const auto& staging = *stagings_.front();
         for (const auto& slice : slices) {
-            if (!slice.ptr) continue;
-            const auto& staging = *stagings_.front();
-            if (staging.isHostMemory(slice.ptr)) continue;
+            if (!slice.ptr || staging.isHostMemory(slice.ptr)) continue;
             if (options_.device_source && staging.isDeviceMemory(slice.ptr))
                 continue;
-            return false;
+            return decline(Refusal::kDeviceSource);
         }
-        return true;
+        return Route::kRelay;
+    }
+
+    bool strict() const { return options_.strict; }
+
+    void refuse(Refusal reason, const std::string& endpoint) {
+        const size_t index = static_cast<size_t>(reason);
+        const uint64_t count = ++refused_[index];
+        // One line per reason every so often, with the count so far.
+        const int64_t now =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        int64_t last = last_refusal_log_ms_[index].load();
+        if ((last != 0 && now - last < kRefusalLogIntervalMs) ||
+            !last_refusal_log_ms_[index].compare_exchange_strong(last, now))
+            return;
+        LOG(WARNING) << "Device relay (strict) failed a transfer to "
+                     << endpoint << ": " << describe(reason) << "; " << count
+                     << " failed for this reason so far";
     }
 
     std::shared_ptr<OperationState> submit(
@@ -527,6 +593,16 @@ class DeviceRelay::Impl {
         s.served_bytes = served_bytes_.load();
         s.rejected_requests = rejected_requests_.load();
         s.retired_slots = retired_slots_.load();
+        s.device_source_ops = device_source_ops_.load();
+        auto refused = [this](Refusal reason) {
+            return refused_[static_cast<size_t>(reason)].load();
+        };
+        s.refused.relay_stopped = refused(Refusal::kRelayStopped);
+        s.refused.no_peer_relay = refused(Refusal::kNoPeerRelay);
+        s.refused.peer_suspended = refused(Refusal::kPeerSuspended);
+        s.refused.device_source = refused(Refusal::kDeviceSource);
+        s.refused.relay_failed = refused(Refusal::kRelayFailed);
+        s.refused.other = refused(Refusal::kOther);
         for (size_t i = 0; i < stagings_.size(); ++i) {
             s.devices.push_back(
                 {stagings_[i]->deviceId(), device_bytes_[i].load()});
@@ -566,7 +642,7 @@ class DeviceRelay::Impl {
    private:
     struct Piece {
         char* slot;        // in this client's slot
-        uint64_t host;     // host memory of this client
+        uint64_t host;     // memory of this client: host, or device memory
         uint64_t staging;  // in the peer's slot
         uint64_t length;
     };
@@ -586,9 +662,44 @@ class DeviceRelay::Impl {
     // What a lookup found, kept until `expires`: a peer can start or stop
     // its relay, and mount device memory, at any time.
     struct CachedPeer {
+        // Nullopt when its segment cannot be opened. An empty rpc_endpoint
+        // means it runs no relay, or there is no device link to it.
         std::optional<Peer> peer;
+        // Failed recently: no relay to it until `expires`.
+        bool suspended = false;
         std::chrono::steady_clock::time_point expires;
     };
+
+    // Whether the relay can take transfers to `known`.
+    static bool relayable(const CachedPeer& known) {
+        return !known.suspended && known.peer &&
+               !known.peer->rpc_endpoint.empty();
+    }
+
+    static const char* describe(Refusal reason) {
+        switch (reason) {
+            case Refusal::kRelayStopped:
+                return "the relay is not running or has no staging slot left";
+            case Refusal::kNoPeerRelay:
+                return "the peer runs no relay, cannot be reached, or has no "
+                       "device link to this client";
+            case Refusal::kPeerSuspended:
+                return "the peer failed recently and is left alone for a while";
+            case Refusal::kDeviceSource:
+                return "a local buffer is not host memory, and not device "
+                       "memory the relay carries "
+                       "(MC_STORE_DEVICE_RELAY_DEVICE_SOURCE)";
+            case Refusal::kRelayFailed:
+                return "the relay gave up, and strict mode has no fallback";
+            case Refusal::kOther:
+                return "no endpoint, or a slice without memory";
+        }
+        return "unknown";
+    }
+
+    static constexpr size_t kRefusals =
+        static_cast<size_t>(Refusal::kOther) + 1;
+    static constexpr int64_t kRefusalLogIntervalMs = 10000;
 
     enum class Outcome {
         kDone,
@@ -702,8 +813,8 @@ class DeviceRelay::Impl {
                 return {false, "bad staging offset"};
         }
         // The middle hop runs from here, so this side needs the device link
-        // to the requester as well.
-        if (!lookup(request.segment))
+        // to the requester as well. Host staging has no device link.
+        if (!options_.host_staging && !relayable(lookup(request.segment)))
             return {false, "no device link to " + request.segment};
         const SegmentHandle segment = engine_->openSegment(request.segment);
         if (segment == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
@@ -775,6 +886,8 @@ class DeviceRelay::Impl {
 
     // ---- requester: this client starts the transfer -----------------------
 
+    // The peer's device buffers and relay service; an empty rpc_endpoint
+    // when it runs no relay or this client has no device link to it.
     std::optional<Peer> resolveFromSegment(const std::string& endpoint) {
         const SegmentHandle segment = engine_->openSegment(endpoint);
         if (segment == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
@@ -782,6 +895,7 @@ class DeviceRelay::Impl {
         const auto desc = engine_->getMetadata()->getSegmentDescByID(segment);
         if (!desc) return std::nullopt;
         Peer peer;
+        bool unlinked = false;
         for (const auto& buffer : desc->buffers) {
             // Host buffers carry no share handle.
             if (buffer.shm_name.empty()) continue;
@@ -789,39 +903,55 @@ class DeviceRelay::Impl {
             if (!std::string_view(buffer.name)
                      .starts_with(kDeviceRelayLocationPrefix))
                 continue;
-            if (!deviceLinked(*desc, buffer, segment_name_))
-                return std::nullopt;
+            if (!deviceLinked(*desc, buffer, segment_name_)) {
+                unlinked = true;
+                continue;
+            }
             peer.rpc_endpoint =
                 buffer.name.substr(kDeviceRelayLocationPrefix.size());
         }
-        if (peer.rpc_endpoint.empty()) return std::nullopt;
+        if (unlinked) {
+            peer.rpc_endpoint.clear();
+            return peer;
+        }
+        // Host staging is a host buffer like any other, which names no
+        // relay: the configuration does.
+        if (peer.rpc_endpoint.empty() && options_.host_staging) {
+            auto it = options_.peers.find(endpoint);
+            if (it == options_.peers.end())
+                it = options_.peers.find(std::string(hostOf(endpoint)));
+            if (it != options_.peers.end()) peer.rpc_endpoint = it->second;
+        }
         return peer;
     }
 
-    std::optional<Peer> lookup(const std::string& endpoint) {
+    CachedPeer lookup(const std::string& endpoint) {
         PeerResolver resolver;
         {
             std::lock_guard<std::mutex> lock(peers_mutex_);
             auto it = peers_.find(endpoint);
             if (it != peers_.end() &&
                 std::chrono::steady_clock::now() < it->second.expires)
-                return it->second.peer;
+                return it->second;
             resolver = resolver_;
         }
         // Not under the lock: opening a segment can go to the network.
-        auto peer =
+        CachedPeer known;
+        known.peer =
             resolver ? resolver(endpoint) : resolveFromSegment(endpoint);
+        known.expires = std::chrono::steady_clock::now() + options_.peer_retry;
         std::lock_guard<std::mutex> lock(peers_mutex_);
-        peers_[endpoint] = {
-            peer, std::chrono::steady_clock::now() + options_.peer_retry};
-        return peer;
+        peers_[endpoint] = known;
+        return known;
     }
 
-    // Leaves the peer alone for a while; the engine carries its transfers.
+    // Leaves the peer alone for a while: without strict mode the engine
+    // carries its transfers. What is known of its device memory stays.
     void suspend(const std::string& endpoint) {
         std::lock_guard<std::mutex> lock(peers_mutex_);
-        peers_[endpoint] = {std::nullopt, std::chrono::steady_clock::now() +
-                                              options_.peer_retry};
+        auto& known = peers_[endpoint];
+        known.suspended = true;
+        known.expires = std::chrono::steady_clock::now() + options_.peer_retry;
     }
 
     Outcome call(const std::string& rpc_endpoint, const Request& request,
@@ -874,7 +1004,9 @@ class DeviceRelay::Impl {
     }
 
     // One round with the peer: stages what the pieces describe in `slot`,
-    // has the peer move it, and for a read copies it out again.
+    // has the peer move it, and for a read copies it out again. Each copy
+    // has finished when it returns: the peer is asked only after the slot
+    // holds the bytes, and the slot is released only after they left it.
     Outcome exchange(const Slot& slot, const std::string& endpoint,
                      const Peer& peer, const Request& request,
                      const std::vector<Piece>& pieces, Clients& clients) {
@@ -905,17 +1037,37 @@ class DeviceRelay::Impl {
         return Outcome::kDone;
     }
 
-    Outcome relay(const Operation& op, Clients& clients, uint64_t& bytes) {
+    // Where a round for a buffer on `device` stages: a slot on that device,
+    // so the copy between them stays on it.
+    std::optional<size_t> slotDevice(int32_t device) const {
+        if (device < 0) return std::nullopt;
+        auto it = staging_of_device_.find(device);
+        if (it == staging_of_device_.end()) return std::nullopt;
+        return it->second;
+    }
+
+    Outcome relay(const Operation& op, Clients& clients, uint64_t& bytes,
+                  bool& device_source) {
+        // The device each local buffer is on, -1 for host memory.
+        std::vector<int32_t> devices(op.transfers.size(), -1);
+        if (options_.device_source) {
+            for (size_t i = 0; i < op.transfers.size(); ++i) {
+                devices[i] = stagings_.front()->deviceOf(op.transfers[i].local);
+                device_source = device_source || devices[i] >= 0;
+            }
+        }
         size_t index = 0;
         uint64_t done = 0;
         std::vector<Piece> pieces;
         while (index < op.transfers.size()) {
             const std::string& endpoint = op.transfers[index].endpoint;
-            const auto peer = lookup(endpoint);
-            if (!peer) return Outcome::kRedo;
+            const CachedPeer known = lookup(endpoint);
+            if (!relayable(known)) return Outcome::kRedo;
+            const Peer& peer = *known.peer;
             // A slot for every round rather than for the transfer, so that
-            // one large transfer goes over all devices too.
-            const auto slot = outbound_.acquire();
+            // one large transfer goes over all devices too; a device buffer
+            // keeps to its own device while it has a slot free.
+            const auto slot = outbound_.acquire(slotDevice(devices[index]));
             if (!slot) return Outcome::kRedo;
 
             // One round: what fits the slot, for one peer.
@@ -947,10 +1099,10 @@ class DeviceRelay::Impl {
                     done = 0;
                 }
             }
-            const Outcome outcome = request.ranges.empty()
-                                        ? Outcome::kDone
-                                        : exchange(*slot, endpoint, *peer,
-                                                   request, pieces, clients);
+            const Outcome outcome =
+                request.ranges.empty()
+                    ? Outcome::kDone
+                    : exchange(*slot, endpoint, peer, request, pieces, clients);
             if (outcome == Outcome::kUnknown) {
                 // The peer could not be fenced and may still read or write
                 // the slot, so it stays out of use.
@@ -982,15 +1134,25 @@ class DeviceRelay::Impl {
                 queue_.pop_front();
             }
             uint64_t bytes = 0;
+            bool device_source = false;
             ErrorCode result = ErrorCode::TRANSFER_FAIL;
-            switch (relay(op, clients, bytes)) {
+            switch (relay(op, clients, bytes, device_source)) {
                 case Outcome::kDone:
                     ++relayed_ops_;
                     relayed_bytes_ += bytes;
+                    if (device_source) ++device_source_ops_;
                     result = ErrorCode::OK;
                     break;
                 case Outcome::kRedo:
-                    if (op.fallback) {
+                    if (options_.strict) {
+                        // The engine could take it over the network.
+                        ++failed_ops_;
+                        refuse(Refusal::kRelayFailed,
+                               op.transfers.empty()
+                                   ? std::string()
+                                   : op.transfers.front().endpoint);
+                        result = ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+                    } else if (op.fallback) {
                         ++fallback_ops_;
                         result = op.fallback();
                     } else {
@@ -1010,6 +1172,8 @@ class DeviceRelay::Impl {
     // One buffer for each device, and the bytes staged in it.
     std::vector<std::unique_ptr<DeviceRelayStaging>> stagings_;
     std::vector<std::atomic<uint64_t>> device_bytes_;
+    // Index in `stagings_` by device id.
+    std::unordered_map<int32_t, size_t> staging_of_device_;
     const DeviceRelayOptions options_;
     const std::string segment_name_;
     const std::string requester_;
@@ -1050,6 +1214,10 @@ class DeviceRelay::Impl {
     std::atomic<uint64_t> served_bytes_{0};
     std::atomic<uint64_t> rejected_requests_{0};
     std::atomic<uint64_t> retired_slots_{0};
+    std::atomic<uint64_t> device_source_ops_{0};
+    std::array<std::atomic<uint64_t>, kRefusals> refused_{};
+    // When a refusal was last logged, by reason; 0 for never.
+    std::array<std::atomic<int64_t>, kRefusals> last_refusal_log_ms_{};
 };
 
 DeviceRelay::DeviceRelay(
@@ -1080,9 +1248,23 @@ void DeviceRelay::setPeerResolver(PeerResolver resolver) {
     impl_->setPeerResolver(std::move(resolver));
 }
 
+DeviceRelay::Route DeviceRelay::route(const std::string& endpoint,
+                                      uint64_t remote, uint64_t length,
+                                      const std::vector<Slice>& slices,
+                                      Refusal* reason) {
+    return impl_->route(endpoint, remote, length, slices, reason);
+}
+
 bool DeviceRelay::eligible(const std::string& endpoint, uint64_t remote,
                            uint64_t length, const std::vector<Slice>& slices) {
-    return impl_->eligible(endpoint, remote, length, slices);
+    return impl_->route(endpoint, remote, length, slices, nullptr) ==
+           Route::kRelay;
+}
+
+bool DeviceRelay::strict() const { return impl_->strict(); }
+
+void DeviceRelay::refuse(Refusal reason, const std::string& endpoint) {
+    impl_->refuse(reason, endpoint);
 }
 
 std::shared_ptr<OperationState> DeviceRelay::submit(

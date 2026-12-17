@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
+#include "device_segment.h"
 #include "client_buffer.h"
 #include "client_service.h"
 #include "config/offload_read_chunk_config.h"
@@ -1250,9 +1251,16 @@ class RealClient : public PyClient {
     };
 #endif
 
+    // MC_STORE_SEGMENT_DEVICE segments, in device memory.
+    struct DeviceSegmentDeleter {
+        void operator()(void *ptr) const { FreeStoreDeviceSegment(ptr); }
+    };
+
     std::vector<std::unique_ptr<void, HugepageSegmentDeleter>>
         hugepage_segment_ptrs_;
     std::vector<std::unique_ptr<void, SegmentDeleter>> segment_ptrs_;
+    std::vector<std::unique_ptr<void, DeviceSegmentDeleter>>
+        device_segment_ptrs_;
     std::vector<std::unique_ptr<void, AscendSegmentDeleter>>
         ascend_segment_ptrs_;
 #ifdef USE_MEMFABRIC

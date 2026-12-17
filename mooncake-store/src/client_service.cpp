@@ -1261,31 +1261,63 @@ void Client::InitTransferSubmitter() {
 
 void Client::InitDeviceRelay() {
     const auto config = DeviceRelayConfig::FromEnvironment();
-    if (config.staging_bytes == 0) return;
-    // The relay rides on the device transport between two accelerators.
-    if (!HasClassicTransport("hip")) {
+    if (config.staging_bytes == 0 && !config.strict) return;
+    std::vector<std::unique_ptr<store::DeviceRelayStaging>> stagings;
+    if (config.staging_bytes == 0) {
+        // Strict, with the relay off: nothing is staged, and host memory of
+        // other hosts is out of reach.
+    } else if (config.host_staging_devices > 0) {
+        // Test mode: host memory stands in for device memory and the middle
+        // hop takes whatever transport there is.
+        LOG(WARNING) << "Device relay stages in host memory on "
+                     << config.host_staging_devices
+                     << " simulated device(s): a test mode, not for traffic";
+        for (size_t i = 0; i < config.host_staging_devices; ++i) {
+            stagings.push_back(store::MakeHostRelayStaging(
+                config.staging_bytes, static_cast<int32_t>(i),
+                config.simulated_device));
+        }
+    } else if (!HasClassicTransport("hip")) {
+        // The relay rides on the device transport between two accelerators.
         LOG(WARNING) << "Device relay needs the hip transport (protocol=\""
                      << protocol_ << "\"), leaving it off";
-        return;
+    } else {
+        stagings = store::MakeAcceleratorRelayStagings(config.staging_bytes,
+                                                       config.devices);
+        if (stagings.empty()) {
+            LOG(WARNING) << "Device relay cannot allocate "
+                         << config.staging_bytes
+                         << " bytes of device memory on any device, leaving "
+                            "it off";
+        }
     }
-    auto stagings = store::MakeAcceleratorRelayStagings(config.staging_bytes,
-                                                        config.devices);
-    if (stagings.empty()) {
-        LOG(WARNING) << "Device relay cannot allocate " << config.staging_bytes
-                     << " bytes of device memory on any device, leaving it "
-                        "off";
-        return;
-    }
+    if (stagings.empty() && !config.strict) return;
     store::DeviceRelayOptions options;
     options.slot_bytes = config.slot_bytes;
     options.same_host = config.same_host;
     options.min_bytes = config.min_bytes;
     options.device_source = config.device_source;
+    options.host_staging = config.host_staging_devices > 0;
+    options.peers = config.peers;
+    options.strict = config.strict;
     auto relay = std::make_shared<store::DeviceRelay>(
         transfer_engine_, std::move(stagings), options, GetSegmentEndpoint());
-    if (!relay->start("0.0.0.0", getHostNameWithoutPort(
-                                     transfer_engine_->getLocalIpAndPort())))
-        return;
+    const bool started =
+        config.staging_bytes > 0 &&
+        relay->start(
+            "0.0.0.0",
+            getHostNameWithoutPort(transfer_engine_->getLocalIpAndPort()),
+            config.port);
+    if (!started) {
+        if (!config.strict) return;
+        // Kept unstarted: it still refuses what only it could carry.
+        LOG(ERROR) << "Device relay is off and MC_STORE_DEVICE_RELAY_STRICT "
+                      "is set: transfers to host memory of other hosts will "
+                      "fail with UNAVAILABLE_IN_CURRENT_MODE";
+    } else if (config.strict) {
+        LOG(INFO) << "Device relay is strict: host memory of other hosts goes "
+                     "through it or not at all";
+    }
     device_relay_ = relay;
     transfer_submitter_->setDeviceRelay(std::move(relay));
 }

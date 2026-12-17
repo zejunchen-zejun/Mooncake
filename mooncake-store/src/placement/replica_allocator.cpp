@@ -1,13 +1,39 @@
 #include "placement/replica_allocator.h"
 
 #include <algorithm>
+#include <atomic>
 #include <unordered_set>
 
+#include "environ.h"
+#include "environment_variables.h"
 #include "local_ssd/manager.h"
 #include "placement/index.h"
 #include "random.h"
 
 namespace mooncake {
+
+namespace {
+
+// -1 follows the environment, 0 and 1 override it.
+std::atomic<int> g_strict_preferred_override{-1};
+
+}  // namespace
+
+bool StrictPreferredSegments() {
+    const int forced =
+        g_strict_preferred_override.load(std::memory_order_relaxed);
+    if (forced >= 0) return forced == 1;
+    static const bool strict = Environ::ReadOr(
+        PlacementEnvironmentVariables::MC_MASTER_STRICT_PREFERRED_SEGMENTS,
+        false);
+    return strict;
+}
+
+void SetStrictPreferredSegmentsForTesting(std::optional<bool> strict) {
+    g_strict_preferred_override.store(strict ? (*strict ? 1 : 0) : -1,
+                                      std::memory_order_relaxed);
+}
+
 namespace {
 
 constexpr size_t kMaxRetryLimit = 100;
@@ -469,6 +495,17 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateWithRanker(
     const auto active_entries = index.active_entries(target_kind);
     if (active_entries.empty()) {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    if (StrictPreferredSegments() && HasExplicitPreference(request.placement)) {
+        // The named segments only, in the order named.
+        std::vector<Replica> result;
+        result.reserve(requirements.count);
+        AllocatePreferredEntries(requirements, request.placement, scratch,
+                                 result);
+        if (result.empty()) {
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+        return result;
     }
     if (request.placement.requester.has_value()) {
         return AllocateWithRequester(index, request, target_kind, scratch);

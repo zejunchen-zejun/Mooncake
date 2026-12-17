@@ -1294,6 +1294,35 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         operation_count += all_slices[i].size();
     }
 
+    if (!use_local_memcpy && replicas.size() > 1) {
+        std::vector<BatchPath> paths;
+        paths.reserve(replicas.size());
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            const auto& handle =
+                replicas[i].get_memory_descriptor().buffer_descriptor;
+            if (canUseLocalMemcpy(handle.transport_endpoint_)) {
+                paths.push_back(BatchPath::kLocalMemcpy);
+                continue;
+            }
+            store::DeviceRelayRefusal reason{};
+            switch (relayRoute({&handle, &all_slices[i], 0}, &reason)) {
+                case store::DeviceRelayRoute::kRelay:
+                    paths.push_back(BatchPath::kDeviceRelay);
+                    break;
+                case store::DeviceRelayRoute::kEngine:
+                    paths.push_back(BatchPath::kEngine);
+                    break;
+                case store::DeviceRelayRoute::kRefuse:
+                    // Nothing of the batch has moved yet.
+                    return refusedTransfer(reason, handle.transport_endpoint_);
+            }
+        }
+        if (std::adjacent_find(paths.begin(), paths.end(),
+                               std::not_equal_to<>()) != paths.end())
+            return submitBatchByPath(replicas, all_slices, paths, op_code,
+                                     intent);
+    }
+
     if (!use_local_memcpy && device_relay_) {
         std::vector<DeviceRelayPart> parts;
         parts.reserve(replicas.size());
@@ -1763,6 +1792,15 @@ TransferSubmitter::submit_batch_get_offload_object(
         return std::nullopt;
     }
 
+    // The offload buffer is host memory of its owner, which this path does
+    // not relay: with the strict relay, it only reads this host's.
+    if (!use_local_memcpy && device_relay_ && device_relay_->strict()) {
+        store::DeviceRelayRefusal reason = store::DeviceRelayRefusal::kOther;
+        if (device_relay_->route(transfer_engine_addr, 0, 0, {}, &reason) !=
+            store::DeviceRelayRoute::kEngine)
+            return refusedTransfer(reason, transfer_engine_addr);
+    }
+
     std::vector<TransferRequest> requests;
     std::vector<MemcpyOperation> operations;
     constexpr uint64_t kMaxAddress = std::numeric_limits<uint64_t>::max();
@@ -2009,25 +2047,166 @@ void TransferSubmitter::setDeviceRelay(
     device_relay_ = std::move(relay);
 }
 
+store::DeviceRelayRoute TransferSubmitter::relayRoute(
+    const DeviceRelayPart& part, store::DeviceRelayRefusal* reason) const {
+    using store::DeviceRelayRoute;
+    if (tent_engine_ || !device_relay_) return DeviceRelayRoute::kEngine;
+    uint64_t length = 0;
+    for (const auto& slice : *part.slices) {
+        // The engine path decides what a slice without memory means, unless
+        // the strict relay keeps the engine out.
+        if (!slice.ptr) {
+            if (reason) *reason = store::DeviceRelayRefusal::kOther;
+            return device_relay_->strict() ? DeviceRelayRoute::kRefuse
+                                           : DeviceRelayRoute::kEngine;
+        }
+        length += slice.size;
+    }
+    return device_relay_->route(
+        part.handle->transport_endpoint_,
+        static_cast<uint64_t>(part.handle->buffer_address_) + part.offset,
+        length, *part.slices, reason);
+}
+
+namespace {
+
+// Done before it started: the strict relay refused it.
+class RefusedOperationState final : public OperationState {
+   public:
+    RefusedOperationState() {
+        result_ = ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+    }
+    bool is_completed() override { return true; }
+    TransferStrategy get_strategy() const override {
+        return TransferStrategy::DEVICE_RELAY;
+    }
+    void wait_for_completion() override {}
+};
+
+}  // namespace
+
+TransferFuture TransferSubmitter::refusedTransfer(
+    store::DeviceRelayRefusal reason, const std::string& endpoint) {
+    device_relay_->refuse(reason, endpoint);
+    return TransferFuture(std::make_shared<RefusedOperationState>());
+}
+
+namespace {
+
+// The batches one batch was cut into, completing as one: with the first
+// error any of them reports.
+class SplitBatchOperationState final : public OperationState {
+   public:
+    SplitBatchOperationState(std::vector<TransferFuture> parts,
+                             TransferStrategy strategy)
+        : parts_(std::move(parts)), strategy_(strategy) {}
+
+    bool is_completed() override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (result_.has_value()) return true;
+        }
+        for (const auto& part : parts_) {
+            if (!part.isReady()) return false;
+        }
+        collect();
+        return true;
+    }
+
+    TransferStrategy get_strategy() const override { return strategy_; }
+
+    void wait_for_completion() override { collect(); }
+
+   private:
+    void collect() {
+        std::lock_guard<std::mutex> collecting(collect_mutex_);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (result_.has_value()) return;
+        }
+        ErrorCode result = ErrorCode::OK;
+        for (auto& part : parts_) {
+            const ErrorCode part_result = part.get();
+            if (result == ErrorCode::OK) result = part_result;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            result_ = result;
+        }
+        cv_.notify_all();
+    }
+
+    std::vector<TransferFuture> parts_;
+    const TransferStrategy strategy_;
+    std::mutex collect_mutex_;
+};
+
+}  // namespace
+
+std::optional<TransferFuture> TransferSubmitter::submitBatchByPath(
+    const std::vector<Replica::Descriptor>& replicas,
+    const std::vector<std::vector<Slice>>& all_slices,
+    const std::vector<BatchPath>& paths, TransferRequest::OpCode op_code,
+    TransferIntent intent) {
+    std::vector<TransferFuture> parts;
+    for (const BatchPath path : {BatchPath::kLocalMemcpy,
+                                 BatchPath::kDeviceRelay, BatchPath::kEngine}) {
+        std::vector<Replica::Descriptor> group;
+        std::vector<std::vector<Slice>> group_slices;
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            if (paths[i] != path) continue;
+            group.push_back(replicas[i]);
+            group_slices.push_back(all_slices[i]);
+        }
+        if (group.empty()) continue;
+        // Each group takes a single path, so this does not cut it again
+        // (unless the relay changed its mind meanwhile, which only cuts a
+        // smaller batch).
+        auto future = submit_batch(group, group_slices, op_code, intent);
+        if (!future) {
+            // What went already uses the caller's memory until it is done.
+            for (auto& part : parts) (void)part.get();
+            return std::nullopt;
+        }
+        parts.push_back(std::move(*future));
+    }
+    if (parts.empty()) return std::nullopt;
+    VLOG(1) << "Batch of " << replicas.size() << " replicas cut into "
+            << parts.size() << " batches by path";
+    const TransferStrategy strategy = parts.front().strategy();
+    return TransferFuture(
+        std::make_shared<SplitBatchOperationState>(std::move(parts), strategy));
+}
+
 std::optional<TransferFuture> TransferSubmitter::submitDeviceRelay(
     const std::vector<DeviceRelayPart>& parts, TransferRequest::OpCode op_code,
     TransferIntent intent) {
-    if (tent_engine_ || parts.empty()) return std::nullopt;
+    if (tent_engine_ || parts.empty() || !device_relay_) return std::nullopt;
+
+    // All of it or none: a relayed transfer is redone as a whole. A part
+    // the strict relay refuses fails all of it, before any goes to the
+    // engine.
+    bool relay = true;
+    for (const auto& part : parts) {
+        store::DeviceRelayRefusal reason{};
+        switch (relayRoute(part, &reason)) {
+            case store::DeviceRelayRoute::kRelay:
+                break;
+            case store::DeviceRelayRoute::kEngine:
+                relay = false;
+                break;
+            case store::DeviceRelayRoute::kRefuse:
+                return refusedTransfer(reason,
+                                       part.handle->transport_endpoint_);
+        }
+    }
+    if (!relay) return std::nullopt;
 
     std::vector<store::DeviceRelayTransfer> transfers;
     for (const auto& part : parts) {
         const std::string& endpoint = part.handle->transport_endpoint_;
         const uint64_t remote =
             static_cast<uint64_t>(part.handle->buffer_address_) + part.offset;
-        uint64_t length = 0;
-        for (const auto& slice : *part.slices) {
-            // The engine path decides what a slice without memory means.
-            if (!slice.ptr) return std::nullopt;
-            length += slice.size;
-        }
-        // All of it or none: a relayed transfer is redone as a whole.
-        if (!device_relay_->eligible(endpoint, remote, length, *part.slices))
-            return std::nullopt;
         uint64_t offset = 0;
         for (const auto& slice : *part.slices) {
             transfers.push_back(

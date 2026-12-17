@@ -117,6 +117,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     client_master_address.cpp
     gather_read.cpp
     device_relay.cpp
+    device_segment.cpp
     shared_nvme_kv_backend.cpp
     client_metric.cpp
     master_client.cpp

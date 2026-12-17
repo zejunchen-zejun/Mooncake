@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 
 #include "config/device_relay_config.h"
+#include "device_segment.h"
 #include "replica.h"
 #include "storage_backend.h"
 
@@ -35,8 +36,9 @@ constexpr size_t kSlot = 64 << 10;
 constexpr size_t kStaging = 4 * kSlot;
 constexpr size_t kRegion = 1 << 20;
 
-// Host memory as staging, with a gate the owner's copy to host memory can be
-// held at.
+// Host memory as staging, with gates a copy out of a slot (the owner's copy
+// to host memory, a requester's read) and a copy into a slot can be held at:
+// a held copy is one still running.
 class GatedStaging final : public DeviceRelayStaging {
    public:
     explicit GatedStaging(int32_t device_id = 0)
@@ -44,20 +46,36 @@ class GatedStaging final : public DeviceRelayStaging {
     int32_t deviceId() const override { return memory_->deviceId(); }
     void* base() const override { return memory_->base(); }
     size_t size() const override { return memory_->size(); }
-    bool copyIn(void* staging, const void* host, size_t length) override {
-        return !fail_copies && memory_->copyIn(staging, host, length);
+    bool copyIn(void* staging, const void* local, size_t length) override {
+        if (isDeviceMemory(local)) ++device_copies;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            ++arrived_in_;
+            cv_.notify_all();
+            cv_.wait(lock, [this] { return !closed_in_; });
+        }
+        return !fail_copies && memory_->copyIn(staging, local, length);
     }
-    bool copyOut(void* host, const void* staging, size_t length) override {
+    bool copyOut(void* local, const void* staging, size_t length) override {
+        if (isDeviceMemory(local)) ++device_copies;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             ++arrived_;
             cv_.notify_all();
             cv_.wait(lock, [this] { return !closed_; });
         }
-        return !fail_copies && memory_->copyOut(host, staging, length);
+        return !fail_copies && memory_->copyOut(local, staging, length);
     }
     bool isHostMemory(const void* address) const override {
-        return address != device_address;
+        const char* begin = static_cast<const char*>(device_address);
+        const char* at = static_cast<const char*>(address);
+        return !begin || at < begin || at >= begin + device_length;
+    }
+    bool isDeviceMemory(const void* address) const override {
+        return !isHostMemory(address);
+    }
+    int32_t deviceOf(const void* address) const override {
+        return isHostMemory(address) ? -1 : device_of_buffer;
     }
 
     void close() {
@@ -68,6 +86,7 @@ class GatedStaging final : public DeviceRelayStaging {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             closed_ = false;
+            closed_in_ = false;
         }
         cv_.notify_all();
     }
@@ -75,16 +94,31 @@ class GatedStaging final : public DeviceRelayStaging {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [this] { return arrived_ > 0; });
     }
+    void closeIn() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_in_ = true;
+    }
+    void waitForCopyIn() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return arrived_in_ > 0; });
+    }
 
     std::atomic<bool> fail_copies{false};
+    // [device_address, device_address + device_length) is device memory of
+    // device `device_of_buffer`.
     const void* device_address = nullptr;
+    size_t device_length = 1;
+    int32_t device_of_buffer = 0;
+    std::atomic<int> device_copies{0};
 
    private:
     std::unique_ptr<DeviceRelayStaging> memory_;
     std::mutex mutex_;
     std::condition_variable cv_;
     bool closed_ = false;
+    bool closed_in_ = false;
     size_t arrived_ = 0;
+    size_t arrived_in_ = 0;
 };
 
 struct Node {
@@ -335,6 +369,8 @@ TEST_F(DeviceRelayTest, FailedStagingCopyFallsBack) {
 TEST_F(DeviceRelayTest, Eligibility) {
     DeviceRelayOptions options;
     options.min_bytes = 1024;
+    // Device memory is carried by default; here it is not.
+    options.device_source = false;
     start(options);
     std::vector<char> data(4096);
     const std::vector<Slice> slices{{data.data(), data.size()}};
@@ -523,6 +559,295 @@ TEST_F(DeviceRelayTest, BusyDeviceIsPassedOver) {
     EXPECT_EQ(fallbacks, 0);
 }
 
+// device_source is on by default.
+TEST_F(DeviceRelayTest, DeviceMemoryIsRelayed) {
+    start();
+    const size_t size = 3 * kSlot + 99;
+    auto data = pattern(size, 41);
+    requester.staging->device_address = data.data();
+    requester.staging->device_length = size;
+    EXPECT_TRUE(requester.relay->eligible(owner.name, remote(0), size,
+                                          {{data.data(), size}}));
+    ASSERT_EQ(run({{owner.name, data.data(), remote(0), size}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), size), 0);
+
+    std::vector<char> back(size + 2, 0x5a);
+    requester.staging->device_address = back.data() + 1;
+    requester.staging->device_length = size;
+    ASSERT_EQ(run({{owner.name, back.data() + 1, remote(0), size}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(back.data() + 1, data.data(), size), 0);
+    EXPECT_EQ(back.front(), 0x5a);
+    EXPECT_EQ(back.back(), 0x5a);
+    // Four rounds each way, each copied on the device at this end; the owner
+    // copies to and from host memory as ever.
+    EXPECT_EQ(requester.staging->device_copies, 8);
+    EXPECT_EQ(owner.staging->device_copies, 0);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.relayed_ops, 2u);
+    EXPECT_EQ(stats.relayed_bytes, 2 * size);
+    EXPECT_EQ(stats.device_source_ops, 2u);
+    EXPECT_EQ(owner.relay->stats().served_requests, 8u);
+    EXPECT_EQ(fallbacks, 0);
+
+    // Host and device buffers in one operation: each piece is copied its way.
+    requester.staging->device_copies = 0;
+    auto host = pattern(1000, 42);
+    requester.staging->device_address = data.data();
+    requester.staging->device_length = size;
+    ASSERT_EQ(run({{owner.name, host.data(), remote(0), host.size()},
+                   {owner.name, data.data(), remote(8192), 2000}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, host.data(), host.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region + 8192, data.data(), 2000), 0);
+    EXPECT_EQ(requester.staging->device_copies, 1);
+    EXPECT_EQ(requester.relay->stats().device_source_ops, 3u);
+}
+
+TEST_F(DeviceRelayTest, DeviceBufferTakesASlotOnItsDevice) {
+    start({}, 3);
+    // A buffer on device 2: every round stages there at this end.
+    auto data = pattern(6 * kSlot, 43);
+    requester.staging->device_address = data.data();
+    requester.staging->device_length = data.size();
+    requester.staging->device_of_buffer = 2;
+    ASSERT_EQ(run({{owner.name, data.data(), remote(0), data.size()}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), data.size()), 0);
+    EXPECT_EQ(deviceBytes(*requester.relay),
+              (std::vector<uint64_t>{0, 0, 6 * kSlot}));
+    // The owner's side takes its devices in turn as ever.
+    EXPECT_EQ(deviceBytes(*owner.relay), std::vector<uint64_t>(3, 2 * kSlot));
+
+    // A host buffer goes on with the turn where it was.
+    auto host = pattern(kSlot, 44);
+    ASSERT_EQ(run({{owner.name, host.data(), remote(6 * kSlot), host.size()}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(deviceBytes(*requester.relay),
+              (std::vector<uint64_t>{kSlot, 0, 6 * kSlot}));
+    EXPECT_EQ(requester.relay->stats().device_source_ops, 1u);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+TEST_F(DeviceRelayTest, BusyBufferDeviceFallsBackToTheTurn) {
+    // One slot for each role on each of two devices.
+    constexpr size_t kBig = kStaging / 2;
+    start({}, 2, kBig);
+    // Device memory of device 1: a buffer to write from, one to read into.
+    std::vector<char> device_memory(4096 + 2 * kBig);
+    auto data = pattern(4096, 45);
+    std::memcpy(device_memory.data(), data.data(), data.size());
+    requester.staging->device_address = device_memory.data();
+    requester.staging->device_length = device_memory.size();
+    requester.staging->device_of_buffer = 1;
+    auto stored = pattern(2 * kBig, 46);
+    std::memcpy(owner.region + 4096, stored.data(), stored.size());
+
+    // A write the owner does not finish holds the slot of device 1 here and
+    // that of device 0 at the owner.
+    owner.staging->close();
+    auto held = requester.relay->submit(
+        {{owner.name, device_memory.data(), remote(0), 4096}},
+        TransferRequest::WRITE, countingFallback());
+    ASSERT_TRUE(held);
+    owner.staging->waitForCopy();
+
+    // The next buffer on device 1 stages on device 0 rather than waiting.
+    char* back = device_memory.data() + 4096;
+    ASSERT_EQ(run({{owner.name, back, remote(4096), 2 * kBig}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(back, stored.data(), stored.size()), 0);
+    EXPECT_EQ(deviceBytes(*requester.relay),
+              (std::vector<uint64_t>{2 * kBig, 0}));
+    EXPECT_EQ(deviceBytes(*owner.relay), (std::vector<uint64_t>{0, 2 * kBig}));
+
+    owner.staging->open();
+    EXPECT_EQ(TransferFuture(held).get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), data.size()), 0);
+    EXPECT_EQ(deviceBytes(*requester.relay),
+              (std::vector<uint64_t>{2 * kBig, 4096}));
+    EXPECT_EQ(requester.relay->stats().device_source_ops, 2u);
+    EXPECT_EQ(fallbacks, 0);
+}
+
+// Host staging finds a peer's relay in the options: a host buffer names
+// none in the segment descriptors.
+TEST_F(DeviceRelayTest, HostStagingFindsPeersInTheOptions) {
+    DeviceRelayOptions options;
+    options.slot_bytes = kSlot;
+    options.same_host = true;
+    options.host_staging = true;
+    owner.start(options);
+    ASSERT_FALSE(HasFatalFailure());
+    // Without an entry the peer is not relayed to.
+    {
+        Node stranger;
+        stranger.start(options);
+        ASSERT_FALSE(HasFatalFailure());
+        std::vector<char> probe(4096);
+        EXPECT_FALSE(stranger.relay->eligible(owner.name, remote(0), 4096,
+                                              {{probe.data(), probe.size()}}));
+        stranger.stop();
+    }
+    options.peers = {{owner.name, owner.relay->endpoint()}};
+    requester.start(options);
+    ASSERT_FALSE(HasFatalFailure());
+
+    const size_t size = 2 * kSlot + 5;
+    auto data = pattern(size, 47);
+    ASSERT_EQ(run({{owner.name, data.data(), remote(100), size}},
+                  TransferRequest::WRITE),
+              ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region + 100, data.data(), size), 0);
+    std::vector<char> back(size);
+    ASSERT_EQ(run({{owner.name, back.data(), remote(100), size}},
+                  TransferRequest::READ),
+              ErrorCode::OK);
+    EXPECT_EQ(back, data);
+    EXPECT_EQ(fallbacks, 0);
+    EXPECT_EQ(owner.relay->stats().served_requests, 6u);
+}
+
+TEST_F(DeviceRelayTest, StrictRelayFailsInsteadOfFallingBack) {
+    DeviceRelayOptions options;
+    options.strict = true;
+    start(options);
+    auto data = pattern(4096, 61);
+    // The owner refuses: there is no fallback to run.
+    owner.relay->removeRegion(owner.region);
+    EXPECT_EQ(run({{owner.name, data.data(), remote(0), 4096}},
+                  TransferRequest::WRITE),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(fallbacks, 0);
+    EXPECT_EQ(std::vector<char>(owner.region, owner.region + 4096),
+              std::vector<char>(4096, 0));
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.fallback_ops, 0u);
+    EXPECT_EQ(stats.failed_ops, 1u);
+    EXPECT_EQ(stats.refused.relay_failed, 1u);
+    EXPECT_EQ(stats.refused.total(), 1u);
+}
+
+TEST_F(DeviceRelayTest, StrictRelayRoutes) {
+    using Route = DeviceRelay::Route;
+    using Refusal = DeviceRelay::Refusal;
+    DeviceRelayOptions options;
+    options.strict = true;
+    // Does not apply in strict mode.
+    options.min_bytes = 1 << 20;
+    // Device memory is not carried here.
+    options.device_source = false;
+    start(options);
+    std::vector<char> data(4096);
+    const std::vector<Slice> slices{{data.data(), data.size()}};
+    Refusal why{};
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices),
+              Route::kRelay);
+    // This process's own segment.
+    EXPECT_EQ(requester.relay->route(requester.name, remote(0), 4096, slices),
+              Route::kEngine);
+    // A peer that cannot be reached.
+    EXPECT_EQ(
+        requester.relay->route("127.0.0.1:1", remote(0), 4096, slices, &why),
+        Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kNoPeerRelay);
+    EXPECT_EQ(requester.relay->route("", remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kOther);
+    // A device buffer, with device_source off.
+    requester.staging->device_address = data.data();
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kDeviceSource);
+    requester.staging->device_address = nullptr;
+
+    // A peer without a relay: its device memory is reachable, its host
+    // memory is not.
+    requester.relay->setPeerResolver(
+        [this](const std::string&) -> std::optional<DeviceRelay::Peer> {
+            return DeviceRelay::Peer{"", {{remote(8192), 4096}}};
+        });
+    EXPECT_EQ(requester.relay->route(owner.name, remote(8192), 4096, slices),
+              Route::kEngine);
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kNoPeerRelay);
+
+    // A peer that failed is left alone for a while.
+    connect(requester, owner);
+    owner.relay->removeRegion(owner.region);
+    EXPECT_EQ(run({{owner.name, data.data(), remote(0), 4096}},
+                  TransferRequest::WRITE),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kPeerSuspended);
+
+    // A stopped relay takes nothing, and device memory stays reachable.
+    requester.relay->setPeerResolver(
+        [this](const std::string&) -> std::optional<DeviceRelay::Peer> {
+            return DeviceRelay::Peer{owner.relay->endpoint(),
+                                     {{remote(8192), 4096}}};
+        });
+    requester.relay->stop();
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices, &why),
+              Route::kRefuse);
+    EXPECT_EQ(why, Refusal::kRelayStopped);
+    EXPECT_EQ(requester.relay->route(owner.name, remote(8192), 4096, slices),
+              Route::kEngine);
+    // Nothing is counted until a transfer is failed for it.
+    EXPECT_EQ(requester.relay->stats().refused.no_peer_relay, 0u);
+    requester.relay->refuse(Refusal::kNoPeerRelay, owner.name);
+    EXPECT_EQ(requester.relay->stats().refused.no_peer_relay, 1u);
+}
+
+TEST_F(DeviceRelayTest, WithoutStrictTheEngineTakesWhatTheRelayDoesNot) {
+    using Route = DeviceRelay::Route;
+    start();
+    std::vector<char> data(4096);
+    const std::vector<Slice> slices{{data.data(), data.size()}};
+    requester.relay->setPeerResolver(
+        [](const std::string&) -> std::optional<DeviceRelay::Peer> {
+            return DeviceRelay::Peer{"", {}};
+        });
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices),
+              Route::kEngine);
+    EXPECT_EQ(requester.relay->route("", remote(0), 4096, slices),
+              Route::kEngine);
+    requester.relay->stop();
+    EXPECT_EQ(requester.relay->route(owner.name, remote(0), 4096, slices),
+              Route::kEngine);
+}
+
+TEST(DeviceRelayStagingTest, HostStagingCanSimulateADevice) {
+    char buffer[64];
+    std::memset(buffer, 7, sizeof(buffer));
+    auto plain = MakeHostRelayStaging(kSlot, 3);
+    ASSERT_TRUE(plain);
+    EXPECT_TRUE(plain->isHostMemory(buffer));
+    EXPECT_FALSE(plain->isDeviceMemory(buffer));
+    EXPECT_EQ(plain->deviceOf(buffer), -1);
+
+    auto simulated = MakeHostRelayStaging(kSlot, 3, 5);
+    ASSERT_TRUE(simulated);
+    EXPECT_EQ(simulated->deviceId(), 3);
+    EXPECT_FALSE(simulated->isHostMemory(buffer));
+    EXPECT_TRUE(simulated->isDeviceMemory(buffer));
+    EXPECT_EQ(simulated->deviceOf(buffer), 5);
+    // The copies stay plain memory copies.
+    ASSERT_TRUE(simulated->copyIn(simulated->base(), buffer, sizeof(buffer)));
+    char out[64] = {};
+    ASSERT_TRUE(simulated->copyOut(out, simulated->base(), sizeof(out)));
+    EXPECT_EQ(std::memcmp(out, buffer, sizeof(out)), 0);
+}
+
 // The submitter sends eligible transfers through the relay and the rest, or
 // what the relay gives up on, through the transfer engine.
 class DeviceRelaySubmitterTest : public DeviceRelayTest {
@@ -530,8 +855,8 @@ class DeviceRelaySubmitterTest : public DeviceRelayTest {
     std::shared_ptr<StorageBackend> backend;
     std::unique_ptr<TransferSubmitter> submitter;
 
-    void startSubmitter() {
-        start();
+    void startSubmitter(DeviceRelayOptions options = {}) {
+        start(options);
         submitter = std::make_unique<TransferSubmitter>(
             *requester.engine, backend, requester.name);
         submitter->setDeviceRelay(requester.relay);
@@ -544,11 +869,24 @@ class DeviceRelaySubmitterTest : public DeviceRelayTest {
     }
 
     Replica::Descriptor replica(size_t offset, size_t size) const {
+        return replicaAt(owner.name, remote(offset), size);
+    }
+
+    // A replica in this client's own segment, which the submitter copies by
+    // itself.
+    Replica::Descriptor ownReplica(size_t offset, size_t size) const {
+        return replicaAt(requester.name,
+                         reinterpret_cast<uint64_t>(requester.region) + offset,
+                         size);
+    }
+
+    static Replica::Descriptor replicaAt(const std::string& endpoint,
+                                         uint64_t address, size_t size) {
         MemoryDescriptor memory;
         memory.buffer_descriptor.size_ = size;
-        memory.buffer_descriptor.buffer_address_ = remote(offset);
+        memory.buffer_descriptor.buffer_address_ = address;
         memory.buffer_descriptor.protocol_ = "tcp";
-        memory.buffer_descriptor.transport_endpoint_ = owner.name;
+        memory.buffer_descriptor.transport_endpoint_ = endpoint;
         Replica::Descriptor descriptor;
         descriptor.descriptor_variant = memory;
         descriptor.status = ReplicaStatus::COMPLETE;
@@ -632,6 +970,169 @@ TEST_F(DeviceRelaySubmitterTest, RejectedTransferFinishesOnTheEngine) {
     EXPECT_EQ(owner.relay->stats().rejected_requests, 1u);
 }
 
+// Tiered placement spreads the replicas of one batch: this client's own
+// segment, a host segment of the peer, device memory of the peer. Each part
+// takes its own path and the batch completes as one.
+TEST_F(DeviceRelaySubmitterTest, MixedBatchTakesEachReplicaItsOwnWay) {
+    startSubmitter();
+    // The upper half of the peer's region stands for its device memory,
+    // which the device transport reaches in one hop.
+    requester.relay->setPeerResolver(
+        [this](const std::string& peer) -> std::optional<DeviceRelay::Peer> {
+            if (peer != owner.name) return std::nullopt;
+            return DeviceRelay::Peer{owner.relay->endpoint(),
+                                     {{remote(kRegion / 2), kRegion / 2}}};
+        });
+    auto own = pattern(5000, 51), dram = pattern(kSlot + 7, 52),
+         hbm = pattern(3000, 53);
+    std::vector<Replica::Descriptor> replicas{ownReplica(100, own.size()),
+                                              replica(0, dram.size()),
+                                              replica(kRegion / 2, hbm.size())};
+    std::vector<std::vector<Slice>> slices{{{own.data(), own.size()}},
+                                           {{dram.data(), dram.size()}},
+                                           {{hbm.data(), hbm.size()}}};
+    auto put =
+        submitter->submit_batch(replicas, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(put);
+    ASSERT_EQ(put->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(requester.region + 100, own.data(), own.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region, dram.data(), dram.size()), 0);
+    EXPECT_EQ(std::memcmp(owner.region + kRegion / 2, hbm.data(), hbm.size()),
+              0);
+    // Only the peer's host memory went through the relay.
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 1u);
+    EXPECT_EQ(requester.relay->stats().relayed_bytes, dram.size());
+
+    std::vector<char> own2(own.size()), dram2(dram.size()), hbm2(hbm.size());
+    std::vector<std::vector<Slice>> out{{{own2.data(), own2.size()}},
+                                        {{dram2.data(), dram2.size()}},
+                                        {{hbm2.data(), hbm2.size()}}};
+    auto get = submitter->submit_batch(replicas, out, TransferRequest::READ);
+    ASSERT_TRUE(get);
+    ASSERT_EQ(get->get(), ErrorCode::OK);
+    EXPECT_EQ(own2, own);
+    EXPECT_EQ(dram2, dram);
+    EXPECT_EQ(hbm2, hbm);
+    auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.relayed_ops, 2u);
+    EXPECT_EQ(stats.relayed_bytes, 2 * dram.size());
+    EXPECT_EQ(stats.fallback_ops, 0u);
+
+    // Alone, a replica in the peer's device memory goes to the engine.
+    std::vector<char> hbm3(hbm.size());
+    std::vector<Slice> single{{hbm3.data(), hbm3.size()}};
+    auto direct = submitter->submit(replica(kRegion / 2, hbm.size()), single,
+                                    TransferRequest::READ);
+    ASSERT_TRUE(direct);
+    EXPECT_EQ(direct->strategy(), TransferStrategy::TRANSFER_ENGINE);
+    ASSERT_EQ(direct->get(), ErrorCode::OK);
+    EXPECT_EQ(hbm3, hbm);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 2u);
+}
+
+// A batch whose replicas all take one path stays one batch.
+TEST_F(DeviceRelaySubmitterTest, BatchOnOnePathIsNotCut) {
+    startSubmitter();
+    auto own = pattern(4000, 54), more = pattern(5000, 55);
+    std::vector<Replica::Descriptor> replicas{ownReplica(0, own.size()),
+                                              ownReplica(8192, more.size())};
+    std::vector<std::vector<Slice>> slices{{{own.data(), own.size()}},
+                                           {{more.data(), more.size()}}};
+    auto put =
+        submitter->submit_batch(replicas, slices, TransferRequest::WRITE);
+    ASSERT_TRUE(put);
+    EXPECT_EQ(put->strategy(), TransferStrategy::LOCAL_MEMCPY);
+    ASSERT_EQ(put->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(requester.region, own.data(), own.size()), 0);
+    EXPECT_EQ(std::memcmp(requester.region + 8192, more.data(), more.size()),
+              0);
+    EXPECT_EQ(requester.relay->stats().relayed_ops, 0u);
+}
+
+// The peer runs no relay: its host memory is only reachable through the
+// engine, and its device memory directly.
+DeviceRelay::PeerResolver NoRelayAt(const std::string& name,
+                                    uint64_t device_base,
+                                    uint64_t device_size) {
+    return [=](const std::string& peer) -> std::optional<DeviceRelay::Peer> {
+        if (peer != name) return std::nullopt;
+        return DeviceRelay::Peer{"", {{device_base, device_size}}};
+    };
+}
+
+TEST_F(DeviceRelaySubmitterTest, StrictRelayKeepsHostMemoryOffTheEngine) {
+    DeviceRelayOptions options;
+    options.strict = true;
+    startSubmitter(options);
+    requester.relay->setPeerResolver(
+        NoRelayAt(owner.name, remote(kRegion / 2), kRegion / 2));
+    auto data = pattern(5000, 62);
+    const std::vector<char> untouched(data.size(), 0);
+    std::vector<Slice> slices{{data.data(), data.size()}};
+
+    // Host memory of the peer: refused, nothing written.
+    auto put = submitter->submit(replica(0, data.size()), slices,
+                                 TransferRequest::WRITE);
+    ASSERT_TRUE(put);
+    EXPECT_EQ(put->get(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(std::vector<char>(owner.region, owner.region + data.size()),
+              untouched);
+    EXPECT_EQ(requester.relay->stats().refused.no_peer_relay, 1u);
+
+    // Device memory of the peer goes straight to the engine as ever.
+    auto direct = submitter->submit(replica(kRegion / 2, data.size()), slices,
+                                    TransferRequest::WRITE);
+    ASSERT_TRUE(direct);
+    EXPECT_EQ(direct->strategy(), TransferStrategy::TRANSFER_ENGINE);
+    ASSERT_EQ(direct->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region + kRegion / 2, data.data(), data.size()),
+              0);
+
+    // A batch with one part out of reach fails as a whole, before any of
+    // it moves: the worker's own segment is not written either.
+    std::vector<Replica::Descriptor> replicas{ownReplica(0, data.size()),
+                                              replica(8192, data.size())};
+    std::vector<std::vector<Slice>> batch{{{data.data(), data.size()}},
+                                          {{data.data(), data.size()}}};
+    auto both =
+        submitter->submit_batch(replicas, batch, TransferRequest::WRITE);
+    ASSERT_TRUE(both);
+    EXPECT_EQ(both->get(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(
+        std::vector<char>(requester.region, requester.region + data.size()),
+        untouched);
+    EXPECT_EQ(requester.relay->stats().refused.no_peer_relay, 2u);
+
+    // A relay that gives up does not fall back either.
+    connect(requester, owner);
+    owner.relay->removeRegion(owner.region);
+    auto refused = submitter->submit(replica(4096, data.size()), slices,
+                                     TransferRequest::WRITE);
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->get(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    EXPECT_EQ(std::vector<char>(owner.region + 4096,
+                                owner.region + 4096 + data.size()),
+              untouched);
+    const auto stats = requester.relay->stats();
+    EXPECT_EQ(stats.refused.relay_failed, 1u);
+    EXPECT_EQ(stats.fallback_ops, 0u);
+}
+
+TEST_F(DeviceRelaySubmitterTest, WithoutStrictTheEngineTakesHostMemory) {
+    startSubmitter();
+    requester.relay->setPeerResolver(
+        NoRelayAt(owner.name, remote(kRegion / 2), kRegion / 2));
+    auto data = pattern(5000, 63);
+    std::vector<Slice> slices{{data.data(), data.size()}};
+    auto put = submitter->submit(replica(0, data.size()), slices,
+                                 TransferRequest::WRITE);
+    ASSERT_TRUE(put);
+    EXPECT_EQ(put->strategy(), TransferStrategy::TRANSFER_ENGINE);
+    ASSERT_EQ(put->get(), ErrorCode::OK);
+    EXPECT_EQ(std::memcmp(owner.region, data.data(), data.size()), 0);
+    EXPECT_EQ(requester.relay->stats().refused.total(), 0u);
+}
+
 TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
     for (const char* name :
          {"MC_STORE_DEVICE_RELAY_SIZE_MB", "MC_STORE_DEVICE_RELAY_SLOT_MB",
@@ -677,6 +1178,144 @@ TEST(DeviceRelayConfigTest, ReadsTheEnvironment) {
           "MC_STORE_DEVICE_RELAY_DEVICES", "MC_STORE_DEVICE_RELAY_SAME_HOST",
           "MC_STORE_DEVICE_RELAY_MIN_BYTES"})
         unsetenv(name);
+}
+
+constexpr const char* kRelayVariables[] = {
+    "MC_STORE_DEVICE_RELAY_SIZE_MB",
+    "MC_STORE_DEVICE_RELAY_SLOT_MB",
+    "MC_STORE_DEVICE_RELAY_DEVICES",
+    "MC_STORE_DEVICE_RELAY_SAME_HOST",
+    "MC_STORE_DEVICE_RELAY_MIN_BYTES",
+    "MC_STORE_DEVICE_RELAY_DEVICE_SOURCE",
+    "MC_STORE_DEVICE_RELAY_DEVICE_BUFFERS",
+    "MC_STORE_DEVICE_RELAY_PORT",
+    "MC_STORE_DEVICE_RELAY_HOST_STAGING",
+    "MC_STORE_DEVICE_RELAY_SIM_DEVICE",
+    "MC_STORE_DEVICE_RELAY_PEERS",
+    "MC_STORE_DEVICE_RELAY_STRICT"};
+
+TEST(DeviceRelayConfigTest, StrictOutlivesARelayLeftOff) {
+    for (const char* name : kRelayVariables) unsetenv(name);
+    EXPECT_FALSE(DeviceRelayConfig::FromEnvironment().strict);
+    setenv("MC_STORE_DEVICE_RELAY_STRICT", "1", 1);
+    auto config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 0u);
+    setenv("MC_STORE_DEVICE_RELAY_SIZE_MB", "64", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 64ull << 20);
+    // A setting that turns the relay off leaves it strict.
+    setenv("MC_STORE_DEVICE_RELAY_DEVICES", "x", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 0u);
+    setenv("MC_STORE_DEVICE_RELAY_DEVICES", "0", 1);
+    setenv("MC_STORE_DEVICE_RELAY_SLOT_MB", "32", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 64ull << 20);
+    // Two slots do not fit.
+    setenv("MC_STORE_DEVICE_RELAY_SLOT_MB", "33", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_TRUE(config.strict);
+    EXPECT_EQ(config.staging_bytes, 0u);
+    for (const char* name : kRelayVariables) unsetenv(name);
+}
+
+TEST(DeviceRelayConfigTest, ReadsDeviceSourcePortAndTheTestMode) {
+    for (const char* name : kRelayVariables) unsetenv(name);
+    setenv("MC_STORE_DEVICE_RELAY_SIZE_MB", "64", 1);
+    auto config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_EQ(config.staging_bytes, 64ull << 20);
+    // Device memory is carried unless switched off.
+    EXPECT_TRUE(config.device_source);
+    EXPECT_EQ(config.port, 0);
+    EXPECT_EQ(config.host_staging_devices, 0u);
+    EXPECT_FALSE(config.simulated_device);
+    EXPECT_TRUE(config.peers.empty());
+
+    setenv("MC_STORE_DEVICE_RELAY_DEVICE_SOURCE", "0", 1);
+    EXPECT_FALSE(DeviceRelayConfig::FromEnvironment().device_source);
+    // The older name counts only when the new one is unset.
+    setenv("MC_STORE_DEVICE_RELAY_DEVICE_BUFFERS", "1", 1);
+    EXPECT_FALSE(DeviceRelayConfig::FromEnvironment().device_source);
+    unsetenv("MC_STORE_DEVICE_RELAY_DEVICE_SOURCE");
+    setenv("MC_STORE_DEVICE_RELAY_DEVICE_BUFFERS", "0", 1);
+    EXPECT_FALSE(DeviceRelayConfig::FromEnvironment().device_source);
+    setenv("MC_STORE_DEVICE_RELAY_DEVICE_BUFFERS", "1", 1);
+
+    setenv("MC_STORE_DEVICE_RELAY_PORT", "17900", 1);
+    // Settings of the test mode mean nothing without it.
+    setenv("MC_STORE_DEVICE_RELAY_SIM_DEVICE", "1", 1);
+    setenv("MC_STORE_DEVICE_RELAY_PEERS", "nonsense", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_EQ(config.staging_bytes, 64ull << 20);
+    EXPECT_TRUE(config.device_source);
+    EXPECT_EQ(config.port, 17900);
+    EXPECT_FALSE(config.simulated_device);
+    EXPECT_TRUE(config.peers.empty());
+
+    setenv("MC_STORE_DEVICE_RELAY_HOST_STAGING", "2", 1);
+    setenv("MC_STORE_DEVICE_RELAY_PEERS",
+           "10.0.0.2:12345=10.0.0.2:17900, 10.0.0.3 = 10.0.0.3:17901", 1);
+    config = DeviceRelayConfig::FromEnvironment();
+    EXPECT_EQ(config.host_staging_devices, 2u);
+    EXPECT_EQ(config.simulated_device, std::optional<int32_t>(1));
+    EXPECT_EQ(config.peers.size(), 2u);
+    EXPECT_EQ(config.peers["10.0.0.2:12345"], "10.0.0.2:17900");
+    EXPECT_EQ(config.peers["10.0.0.3"], "10.0.0.3:17901");
+
+    // A value that cannot be read turns the relay off.
+    const std::pair<const char*, const char*> bad[] = {
+        {"MC_STORE_DEVICE_RELAY_PORT", "70000"},
+        {"MC_STORE_DEVICE_RELAY_HOST_STAGING", "65"},
+        {"MC_STORE_DEVICE_RELAY_SIM_DEVICE", "x"},
+        {"MC_STORE_DEVICE_RELAY_SIM_DEVICE", "-1"},
+        {"MC_STORE_DEVICE_RELAY_PEERS", "a=b"},
+        {"MC_STORE_DEVICE_RELAY_PEERS", "a=b:1,c"},
+        {"MC_STORE_DEVICE_RELAY_PEERS", "=b:1"},
+        {"MC_STORE_DEVICE_RELAY_PEERS", "a=b:port"},
+    };
+    for (const auto& [name, value] : bad) {
+        const std::string good = std::getenv(name);
+        setenv(name, value, 1);
+        EXPECT_EQ(DeviceRelayConfig::FromEnvironment().staging_bytes, 0u)
+            << name << "=" << value;
+        setenv(name, good.c_str(), 1);
+    }
+    EXPECT_EQ(DeviceRelayConfig::FromEnvironment().staging_bytes, 64ull << 20);
+    for (const char* name : kRelayVariables) unsetenv(name);
+}
+
+TEST(DeviceSegmentConfigTest, ReadsTheEnvironment) {
+    unsetenv("MC_STORE_SEGMENT_DEVICE");
+    auto config = DeviceSegmentConfig::FromEnvironment();
+    EXPECT_FALSE(config.device);
+    EXPECT_FALSE(config.invalid);
+
+    setenv("MC_STORE_SEGMENT_DEVICE", " 3 ", 1);
+    config = DeviceSegmentConfig::FromEnvironment();
+    EXPECT_EQ(config.device, std::optional<int32_t>(3));
+    EXPECT_FALSE(config.invalid);
+
+    setenv("MC_STORE_SEGMENT_DEVICE", "", 1);
+    EXPECT_FALSE(DeviceSegmentConfig::FromEnvironment().device);
+
+    for (const char* value : {"-1", "gpu3", "1,2", "0x"}) {
+        setenv("MC_STORE_SEGMENT_DEVICE", value, 1);
+        config = DeviceSegmentConfig::FromEnvironment();
+        EXPECT_TRUE(config.invalid) << value;
+        EXPECT_FALSE(config.device) << value;
+    }
+    unsetenv("MC_STORE_SEGMENT_DEVICE");
+}
+
+TEST(DeviceSegmentTest, NeedsADeviceThatExists) {
+    // Either no accelerator at all, or none with this ordinal.
+    EXPECT_EQ(AllocateStoreDeviceSegment(1 << 20, 1 << 20), nullptr);
+    EXPECT_EQ(AllocateStoreDeviceSegment(1 << 20, -1), nullptr);
+    FreeStoreDeviceSegment(nullptr);
 }
 
 }  // namespace

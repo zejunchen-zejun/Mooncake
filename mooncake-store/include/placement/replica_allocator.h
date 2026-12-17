@@ -71,6 +71,17 @@ struct ResolvedPlacement final {
 tl::expected<ResolvedPlacement, ErrorCode> ResolvePlacementRequest(
     const ReplicateConfig& config);
 
+// MC_MASTER_STRICT_PREFERRED_SEGMENTS=1 on the master: a request naming
+// preferred segments is placed in those segments only, tried in the order
+// named. A full segment passes the replica on to the next one; no segment
+// outside the list is used, and with all of them full the request fails
+// with NO_AVAILABLE_HANDLE. Tiered placement relies on it: a worker's own
+// segment first, then another host's DRAM or device memory, and never some
+// other worker's segment.
+bool StrictPreferredSegments();
+// Overrides the environment; nullopt goes back to it. For tests.
+void SetStrictPreferredSegmentsForTesting(std::optional<bool> strict);
+
 struct RandomPlacementPolicy final {};
 struct FreeRatioFirstPlacementPolicy final {};
 

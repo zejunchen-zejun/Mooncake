@@ -1413,6 +1413,21 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         const bool parallel_hugetlb_population =
             (protocol == "rdma" || protocol == "efa") && use_hugepage_;
 
+        // MC_STORE_SEGMENT_DEVICE: the segment lives in memory of one GPU,
+        // which the device transport serves to peers directly.
+        const auto device_segment = DeviceSegmentConfig::FromEnvironment();
+        if (device_segment.invalid ||
+            (device_segment.device && protocol != "hip")) {
+            LOG(ERROR) << "MC_STORE_SEGMENT_DEVICE takes a device ordinal and "
+                          "protocol \"hip\" (protocol is \""
+                       << protocol << "\")";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (device_segment.device) {
+            LOG(INFO) << "Store segments go to device memory of device "
+                      << *device_segment.device;
+        }
+
         while (global_segment_size > 0) {
             size_t segment_size = GetNextSegmentSize(
                 egm_config.enabled ? egm_node_sizes[egm_node_index]
@@ -1432,7 +1447,11 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             bool use_mmap_segment = !seg_numa_nodes.empty() || use_hugepage_;
             std::vector<int> segment_numa_nodes;
 
-            if (egm_config.enabled) {
+            if (device_segment.device) {
+                ptr = AllocateStoreDeviceSegment(segment_size,
+                                                 *device_segment.device);
+                use_mmap_segment = false;
+            } else if (egm_config.enabled) {
                 auto status = NvlinkHostNumaAllocation::Create(
                     egm_numa_nodes[egm_node_index], segment_size, alignment,
                     egm_owner);
@@ -1523,7 +1542,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             LOG(INFO) << "Mounting segment: " << mount_size << " bytes, "
                       << current_glbseg_size << " of " << total_glbseg_size;
 
-            if (egm_config.enabled) {
+            if (device_segment.device) {
+                device_segment_ptrs_.emplace_back(ptr);
+            } else if (egm_config.enabled) {
                 egm_segment_ptrs_.emplace_back(std::move(egm_owner));
             } else if (this->protocol == "ascend" ||
                        this->protocol == "ubshmem") {
@@ -2108,6 +2129,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     }
     hugepage_segment_ptrs_.clear();
     segment_ptrs_.clear();
+    device_segment_ptrs_.clear();
 #ifdef USE_MEMFABRIC
     memfabric_segment_ptrs_.clear();
 #endif

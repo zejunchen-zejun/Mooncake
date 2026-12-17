@@ -698,6 +698,173 @@ TEST(ReplicaAllocatorTest, LocalPolicyCapsHostAffinityRetriesAtMaxRetryLimit) {
     EXPECT_LE(total_calls, 200U);
 }
 
+// MC_MASTER_STRICT_PREFERRED_SEGMENTS for one test.
+class ScopedStrictPreferredSegments {
+   public:
+    explicit ScopedStrictPreferredSegments(bool strict) {
+        SetStrictPreferredSegmentsForTesting(strict);
+    }
+    ~ScopedStrictPreferredSegments() {
+        SetStrictPreferredSegmentsForTesting(std::nullopt);
+    }
+};
+
+TEST(ReplicaAllocatorTest, StrictPreferenceFillsTheNamedSegmentsInOrder) {
+    ScopedStrictPreferredSegments strict(true);
+    PlacementState state;
+    // A worker's own segment, then another host's DRAM, then device memory
+    // of that host; and a segment of some other worker.
+    auto* own = state.Add("own", "own");
+    auto* dram = state.Add("d-dram", "d-dram");
+    auto* hbm = state.Add("d-hbm", "d-hbm");
+    auto* other = state.Add("other-worker", "other-worker");
+    std::vector<std::string> preferred{"own", "d-dram", "d-hbm"};
+    auto request = Request();
+    request.placement.preferred_segment_names = preferred;
+    ReplicaAllocator allocator(RandomPlacementPolicy{});
+    auto access = state.Access();
+    auto place = [&]() -> std::string {
+        auto result = allocator.Allocate(access, request);
+        if (!result) return toString(result.error());
+        EXPECT_EQ(result->size(), 1U);
+        return ReplicaEndpoint(result->front());
+    };
+
+    for (int i = 0; i < 16; ++i) EXPECT_EQ(place(), "own");
+    own->SetUsed(kCapacity);
+    for (int i = 0; i < 16; ++i) EXPECT_EQ(place(), "d-dram");
+    dram->SetUsed(kCapacity);
+    for (int i = 0; i < 16; ++i) EXPECT_EQ(place(), "d-hbm");
+    // All full: nothing, rather than a segment off the list.
+    hbm->SetUsed(kCapacity);
+    auto none = allocator.Allocate(access, request);
+    ASSERT_FALSE(none.has_value());
+    EXPECT_EQ(none.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(other->allocation_calls(), 0U);
+
+    // Room again in the first one: it comes first again.
+    own->SetUsed(0);
+    EXPECT_EQ(place(), "own");
+
+    // Two replicas take the first two segments with room, in order.
+    own->SetUsed(kCapacity);
+    hbm->SetUsed(0);
+    dram->SetUsed(0);
+    auto two = Request(2);
+    two.placement.preferred_segment_names = preferred;
+    auto result = allocator.Allocate(access, two);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->size(), 2U);
+    EXPECT_EQ(ReplicaEndpoint((*result)[0]), "d-dram");
+    EXPECT_EQ(ReplicaEndpoint((*result)[1]), "d-hbm");
+    EXPECT_EQ(other->allocation_calls(), 0U);
+}
+
+TEST(ReplicaAllocatorTest, StrictPreferenceSkipsExcludedAndUnknownSegments) {
+    ScopedStrictPreferredSegments strict(true);
+    PlacementState state;
+    state.Add("d-dram", "d-dram");
+    auto* other = state.Add("other-worker", "other-worker");
+    std::vector<std::string> preferred{"not-mounted", "own", "d-dram"};
+    std::vector<std::string> excluded{"d-dram"};
+    auto request = Request();
+    request.placement.preferred_segment_names = preferred;
+    ReplicaAllocator allocator(RandomPlacementPolicy{});
+    auto access = state.Access();
+    auto result = allocator.Allocate(access, request);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(ReplicaEndpoint(result->front()), "d-dram");
+
+    request.placement.excluded_segment_names = excluded;
+    auto none = allocator.Allocate(access, request);
+    ASSERT_FALSE(none.has_value());
+    EXPECT_EQ(none.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(other->allocation_calls(), 0U);
+}
+
+// The owners a worker names may come up after it, restart, or die. A named
+// segment that is not mounted is passed over like a full one; only when no
+// named segment is mounted with room does the put fail.
+TEST(ReplicaAllocatorTest, StrictPreferenceSkipsSegmentsNotMounted) {
+    ScopedStrictPreferredSegments strict(true);
+    PlacementState state;
+    auto* own = state.Add("own", "own");
+    auto* other = state.Add("other-worker", "other-worker");
+    std::vector<std::string> preferred{"d-hbm", "own", "d-dram"};
+    auto request = Request();
+    request.placement.preferred_segment_names = preferred;
+    ReplicaAllocator allocator(RandomPlacementPolicy{});
+    auto place = [&]() -> std::string {
+        auto access = state.Access();
+        auto result = allocator.Allocate(access, request);
+        if (!result) return toString(result.error());
+        EXPECT_EQ(result->size(), 1U);
+        return ReplicaEndpoint(result->front());
+    };
+    const std::string kNone = toString(ErrorCode::NO_AVAILABLE_HANDLE);
+
+    // Neither of D's owners is up yet.
+    EXPECT_EQ(place(), "own");
+    own->SetUsed(kCapacity);
+    EXPECT_EQ(place(), kNone);
+
+    // D's DRAM owner comes up.
+    state.Add("d-dram", "d-dram");
+    EXPECT_EQ(place(), "d-dram");
+    // D's HBM owner comes up: first in the list, so first again.
+    state.Add("d-hbm", "d-hbm");
+    EXPECT_EQ(place(), "d-hbm");
+    // And goes away (restart, crash): passed over, not a failed put.
+    ASSERT_TRUE(
+        state.index.RemoveCandidate("d-hbm", *state.candidates.back(), {}));
+    EXPECT_EQ(place(), "d-dram");
+    // Room in the worker's own segment again: it is ahead of D's DRAM.
+    own->SetUsed(0);
+    EXPECT_EQ(place(), "own");
+    EXPECT_EQ(other->allocation_calls(), 0U);
+}
+
+TEST(ReplicaAllocatorTest, StrictPreferenceSkipsTheSingleSegmentShortcut) {
+    ScopedStrictPreferredSegments strict(true);
+    PlacementState state;
+    auto* other = state.Add("other-worker", "other-worker");
+    std::vector<std::string> preferred{"own"};
+    auto request = Request();
+    request.placement.preferred_segment_names = preferred;
+    ReplicaAllocator allocator(RandomPlacementPolicy{});
+    auto access = state.Access();
+    auto none = allocator.Allocate(access, request);
+    ASSERT_FALSE(none.has_value());
+    EXPECT_EQ(none.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(other->allocation_calls(), 0U);
+
+    // A request naming no segment still goes anywhere.
+    auto anywhere = allocator.Allocate(access, Request());
+    ASSERT_TRUE(anywhere.has_value());
+    EXPECT_EQ(ReplicaEndpoint(anywhere->front()), "other-worker");
+
+    // The deprecated single preferred segment is held to strictly too.
+    auto single = Request();
+    single.placement.preferred_segment_name = "own";
+    EXPECT_FALSE(allocator.Allocate(access, single).has_value());
+}
+
+TEST(ReplicaAllocatorTest, WithoutStrictPreferenceFullSegmentsSpill) {
+    ScopedStrictPreferredSegments strict(false);
+    PlacementState state;
+    state.Add("own", "own", kCapacity);
+    state.Add("d-dram", "d-dram", kCapacity);
+    state.Add("other-worker", "other-worker");
+    std::vector<std::string> preferred{"own", "d-dram"};
+    auto request = Request();
+    request.placement.preferred_segment_names = preferred;
+    auto access = state.Access();
+    auto result =
+        ReplicaAllocator(RandomPlacementPolicy{}).Allocate(access, request);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(ReplicaEndpoint(result->front()), "other-worker");
+}
+
 // RPC layouts before physical placement was added. Keep the upstream HCA
 // versions unchanged so older readers never interpret placement as HCA data.
 struct LegacyReplicateConfig {

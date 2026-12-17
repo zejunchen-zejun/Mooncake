@@ -2183,12 +2183,15 @@ class MooncakeStorePyWrapper {
 
     int validate_replicate_config(
         const ReplicateConfig &config = ReplicateConfig{}) {
+        // More segments than replicas are candidates in order of preference
+        // (with MC_MASTER_STRICT_PREFERRED_SEGMENTS=1 on the master, the only
+        // ones used).
         if (!config.preferred_segments.empty() &&
-            config.preferred_segments.size() != config.replica_num) {
+            config.preferred_segments.size() < config.replica_num) {
             LOG(ERROR) << "Preferred segments size ("
                        << config.preferred_segments.size()
-                       << ") must match replica_num (" << config.replica_num
-                       << ")";
+                       << ") must be at least replica_num ("
+                       << config.replica_num << ")";
             return to_py_ret(ErrorCode::INVALID_PARAMS);
         }
         return 0;
