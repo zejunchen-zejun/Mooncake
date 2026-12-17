@@ -1606,8 +1606,13 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 }
             }
 
+            // Device memory is not host memory to page-lock (protocol "hip"
+            // segments are pinned otherwise).
             auto pinned_region =
-                TryPinStoreSegment(ptr, mapped_size, this->protocol, "setup");
+                device_segment.device
+                    ? nullptr
+                    : TryPinStoreSegment(ptr, mapped_size, this->protocol,
+                                         "setup");
             auto mount_result =
                 client_->MountSegment(ptr, mount_size, protocol, seg_location);
             if (!mount_result.has_value()) {
