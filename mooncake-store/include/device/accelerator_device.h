@@ -53,6 +53,14 @@ class AcceleratorDevice {
     virtual void SetContext(int32_t device_id) const = 0;
     virtual bool Copy(void* dst, const void* src, size_t size,
                       CopyDirection direction) const = 0;
+    // Enqueue a copy that may still run when the call returns; the calling
+    // thread's next SynchronizeCopies() waits for every copy it enqueued.
+    // A device without asynchronous copies copies right away.
+    virtual bool CopyAsync(void* dst, const void* src, size_t size,
+                           CopyDirection direction) const {
+        return Copy(dst, src, size, direction);
+    }
+    virtual bool SynchronizeCopies() const { return true; }
     virtual PinnedHostBuffer AllocatePinnedHost(size_t size) const = 0;
 };
 

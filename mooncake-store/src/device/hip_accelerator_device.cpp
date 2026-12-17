@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(USE_HIP)
 
@@ -57,6 +58,28 @@ bool BlockingCopy(void* dst, const void* src, size_t size, hipMemcpyKind kind) {
         return false;
     }
     return true;
+}
+
+// The streams this thread enqueued copies on since its last
+// SynchronizeCopies().
+std::unordered_set<hipStream_t>& PendingCopyStreams() {
+    thread_local std::unordered_set<hipStream_t> pending;
+    return pending;
+}
+
+hipMemcpyKind CopyKind(CopyDirection direction) {
+    switch (direction) {
+        case CopyDirection::kHostToDevice:
+            return hipMemcpyHostToDevice;
+        case CopyDirection::kDeviceToHost:
+            return hipMemcpyDeviceToHost;
+        case CopyDirection::kDeviceToDevice:
+            return hipMemcpyDeviceToDevice;
+        case CopyDirection::kHostToHost:
+        case CopyDirection::kAuto:
+            break;
+    }
+    return hipMemcpyDefault;
 }
 
 class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
@@ -132,6 +155,44 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             return false;
         }
         return enqueued;
+    }
+
+    bool CopyAsync(void* dst, const void* src, size_t size,
+                   CopyDirection direction) const override {
+        if (UseLegacySyncCopy()) {
+            return Copy(dst, src, size, direction);
+        }
+        int device_id = -1;
+        if (hipGetDevice(&device_id) != hipSuccess) {
+            hipGetLastError();
+            device_id = -1;
+        }
+        hipStream_t stream = ThreadCopyStream(device_id);
+        if (stream == nullptr) {
+            return Copy(dst, src, size, direction);
+        }
+        // Pending before the enqueue: SynchronizeCopies() then also waits for
+        // whatever of a failed one may have started.
+        PendingCopyStreams().insert(stream);
+        if (hipMemcpyAsync(dst, src, size, CopyKind(direction), stream) !=
+            hipSuccess) {
+            hipGetLastError();
+            return false;
+        }
+        return true;
+    }
+
+    bool SynchronizeCopies() const override {
+        bool ok = true;
+        auto& pending = PendingCopyStreams();
+        for (hipStream_t stream : pending) {
+            if (hipStreamSynchronize(stream) != hipSuccess) {
+                hipGetLastError();
+                ok = false;
+            }
+        }
+        pending.clear();
+        return ok;
     }
 
     PinnedHostBuffer AllocatePinnedHost(size_t size) const override {

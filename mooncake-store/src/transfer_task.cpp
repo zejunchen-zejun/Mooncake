@@ -824,6 +824,19 @@ void MemcpyWorkerPool::workerThread() {
 
         // Execute the task if we have one
         if (task.state) {
+            // Devices this task enqueued copies on; each is waited for once,
+            // after the last op, instead of once per op. The task completes
+            // only after that wait, whichever way it ends: its buffers must
+            // not be reused, or reported done, under a running DMA.
+            std::vector<const device::AcceleratorDevice*> pending_devices;
+            auto wait_for_copies = [&pending_devices]() {
+                bool ok = true;
+                for (const auto* accelerator : pending_devices) {
+                    if (!accelerator->SynchronizeCopies()) ok = false;
+                }
+                pending_devices.clear();
+                return ok;
+            };
             try {
                 bool ok = true;
                 auto runtime_accelerator =
@@ -867,8 +880,15 @@ void MemcpyWorkerPool::workerThread() {
                             direction = device::CopyDirection::kHostToDevice;
                         }
                         accelerator->SetContext(device_id);
-                        if (!accelerator->Copy(op.dest, op.src, op.size,
-                                               direction)) {
+                        // Pending before the copy: a failed one is waited
+                        // for as well.
+                        if (std::find(pending_devices.begin(),
+                                      pending_devices.end(),
+                                      accelerator) == pending_devices.end()) {
+                            pending_devices.push_back(accelerator);
+                        }
+                        if (!accelerator->CopyAsync(op.dest, op.src, op.size,
+                                                    direction)) {
                             LOG(ERROR) << "GPU memcpy failed: src_dev="
                                        << src_info.device_id
                                        << " dst_dev=" << dst_info.device_id
@@ -878,6 +898,13 @@ void MemcpyWorkerPool::workerThread() {
                         }
                     }
                 }
+                // Wait for every copy the task enqueued, also after a failed
+                // one.
+                if (!wait_for_copies()) {
+                    LOG(ERROR) << "GPU memcpy failed while waiting for a "
+                                  "task's copies";
+                    ok = false;
+                }
 
                 VLOG(2) << "Memcpy task completed with "
                         << task.operations.size() << " operations"
@@ -886,6 +913,7 @@ void MemcpyWorkerPool::workerThread() {
                                              : ErrorCode::TRANSFER_FAIL);
             } catch (const std::exception& e) {
                 LOG(ERROR) << "Exception during async memcpy: " << e.what();
+                (void)wait_for_copies();
                 task.state->set_completed(ErrorCode::TRANSFER_FAIL);
             }
         }
